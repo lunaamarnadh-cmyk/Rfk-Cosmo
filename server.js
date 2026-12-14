@@ -10,6 +10,7 @@ const {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
+  DisconnectReason,
   delay,
 } = require('@whiskeysockets/baileys');
 
@@ -191,79 +192,99 @@ async function createAuthSession(mode, phoneNumber = '') {
   const authDir = path.join(SESSIONS_DIR, id);
   fs.mkdirSync(authDir, { recursive: true });
 
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
-  const { version } = await fetchLatestBaileysVersion();
-
-  const sock = makeWASocket({
-    version,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
-    },
-    browser: ['Ubuntu', 'Chrome', '20.0.04'],
-  });
-
   pendingSessions.set(id, { status: 'waiting', session: null });
+  let resolved = false;
+  let activeSock = null;
 
   const timeout = setTimeout(() => {
     pendingSessions.set(id, { status: 'error', message: 'Timed out. Please try again.' });
-    try { sock.end(); } catch (_) {}
+    try { if (activeSock) activeSock.end(); } catch (_) {}
     cleanupSession(authDir);
   }, 180000);
 
-  sock.ev.on('creds.update', saveCreds);
+  return new Promise(async (resolve, reject) => {
+    async function connectSocket(isInitial = false) {
+      const { state, saveCreds } = await useMultiFileAuthState(authDir);
+      const { version } = await fetchLatestBaileysVersion();
 
-  return new Promise((resolve, reject) => {
-    let resolved = false;
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, qr } = update;
-      if (mode === 'qr' && qr && !resolved) {
-        resolved = true;
-        const qrDataUrl = await QRCode.toDataURL(qr);
-        resolve({ id, qr: qrDataUrl });
-      }
-      if (connection === 'open') {
-        clearTimeout(timeout);
-        await delay(2500);
-        try {
-          const credsRaw = fs.readFileSync(path.join(authDir, 'creds.json'), 'utf8');
-          const sessionString = 'RFK~' + Buffer.from(credsRaw).toString('base64');
-          const userJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-          await sock.sendMessage(userJid, { text: sessionString });
-          await sock.sendMessage(userJid, {
-            text: `╭━━━〔 ☭ *RFK BOT* ☭ 〕━━━╮\n┃ ✅ *RFK~ Session ID Generated!*\n┃ ⚠️ Do not share this ID with anyone.\n╰━━━━━━━━━━━━━━━━━━╯\n> *RFK MODS*`,
-          });
-          pendingSessions.set(id, { status: 'connected', session: sessionString });
-        } catch (err) {
-          pendingSessions.set(id, { status: 'error', message: 'Failed to read credentials.' });
-        } finally {
-          await delay(1500);
-          try { sock.end(); } catch (_) {}
-          cleanupSession(authDir);
+      const sock = makeWASocket({
+        version,
+        logger: pino({ level: 'silent' }),
+        printQRInTerminal: false,
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
+        },
+        browser: ['Ubuntu', 'Chrome', '20.0.04'],
+      });
+      activeSock = sock;
+
+      sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (isInitial && mode === 'qr' && qr && !resolved) {
+          resolved = true;
+          const qrDataUrl = await QRCode.toDataURL(qr);
+          resolve({ id, qr: qrDataUrl });
         }
-      }
-    });
 
-    if (mode === 'pair') {
-      setTimeout(async () => {
-        try {
-          const code = await sock.requestPairingCode(phoneNumber);
-          if (!resolved) {
-            resolved = true;
-            resolve({ id, code });
-          }
-        } catch (err) {
+        if (connection === 'open') {
           clearTimeout(timeout);
-          cleanupSession(authDir);
-          if (!resolved) {
-            resolved = true;
-            reject(err);
+          await delay(3000);
+          try {
+            const credsRaw = fs.readFileSync(path.join(authDir, 'creds.json'), 'utf8');
+            const sessionString = 'RFK~' + Buffer.from(credsRaw).toString('base64');
+            const userJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
+            await sock.sendMessage(userJid, { text: sessionString });
+            await sock.sendMessage(userJid, {
+              text: `╭━━━〔 ☭ *RFK BOT* ☭ 〕━━━╮\n┃ ✅ *RFK~ Session ID Generated!*\n┃ ⚠️ Do not share this ID with anyone.\n╰━━━━━━━━━━━━━━━━━━╯\n> *RFK MODS*`,
+            });
+            pendingSessions.set(id, { status: 'connected', session: sessionString });
+          } catch (err) {
+            pendingSessions.set(id, { status: 'error', message: 'Failed to read credentials.' });
+          } finally {
+            await delay(2000);
+            try { sock.end(); } catch (_) {}
+            cleanupSession(authDir);
           }
         }
-      }, 2000);
+
+        if (connection === 'close') {
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          // Reconnect automatically when WhatsApp requires restart (515) after pairing
+          if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+            connectSocket(false);
+          } else if (statusCode === DisconnectReason.loggedOut) {
+            clearTimeout(timeout);
+            pendingSessions.set(id, { status: 'error', message: 'Logged out. Try again.' });
+            cleanupSession(authDir);
+          }
+        }
+      });
+
+      if (isInitial && mode === 'pair') {
+        setTimeout(async () => {
+          try {
+            const code = await sock.requestPairingCode(phoneNumber);
+            if (!resolved) {
+              resolved = true;
+              resolve({ id, code });
+            }
+          } catch (err) {
+            clearTimeout(timeout);
+            cleanupSession(authDir);
+            if (!resolved) {
+              resolved = true;
+              reject(err);
+            }
+          }
+        }, 2500);
+      }
     }
+
+    connectSocket(true);
   });
 }
 
