@@ -232,20 +232,28 @@ async function createAuthSession(mode, phoneNumber = '') {
 
         if (connection === 'open') {
           clearTimeout(timeout);
-          await delay(3000);
           try {
-            const credsRaw = fs.readFileSync(path.join(authDir, 'creds.json'), 'utf8');
+            await saveCreds();
+            await delay(3000);
+            const credsPath = path.join(authDir, 'creds.json');
+            const credsRaw = fs.existsSync(credsPath) ? fs.readFileSync(credsPath, 'utf8') : JSON.stringify(state.creds);
             const sessionString = 'RFK~' + Buffer.from(credsRaw).toString('base64');
-            const userJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-            await sock.sendMessage(userJid, { text: sessionString });
-            await sock.sendMessage(userJid, {
-              text: `╭━━━〔 ☭ *RFK BOT* ☭ 〕━━━╮\n┃ ✅ *RFK~ Session ID Generated!*\n┃ ⚠️ Do not share this ID with anyone.\n╰━━━━━━━━━━━━━━━━━━╯\n> *RFK MODS*`,
-            });
             pendingSessions.set(id, { status: 'connected', session: sessionString });
+            try {
+              const rawId = sock.user?.id || (phoneNumber + '@s.whatsapp.net');
+              const userJid = rawId.split(':')[0].replace(/@.*/, '') + '@s.whatsapp.net';
+              const sent = await sock.sendMessage(userJid, { text: sessionString });
+              await sock.sendMessage(userJid, {
+                text: `╭━━━〔 ☭ *RFK BOT* ☭ 〕━━━╮\n┃ ✅ *RFK~ Session ID Generated!*\n┃ ⚠️ Do not share this ID with anyone.\n╰━━━━━━━━━━━━━━━━━━╯\n> *RFK MODS*`,
+              }, { quoted: sent });
+            } catch (msgErr) {
+              console.error('Message send note:', msgErr.message);
+            }
           } catch (err) {
-            pendingSessions.set(id, { status: 'error', message: 'Failed to read credentials.' });
+            console.error('Creds error:', err);
+            pendingSessions.set(id, { status: 'error', message: 'Error: ' + err.message });
           } finally {
-            await delay(2000);
+            await delay(3000);
             try { sock.end(); } catch (_) {}
             cleanupSession(authDir);
           }
